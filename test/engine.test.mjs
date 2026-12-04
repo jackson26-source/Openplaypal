@@ -107,4 +107,109 @@ t('undo restores the previous state', () => {
   assert.equal(E.call(g), '1-0-2');
 });
 t('spoken call', () => assert.equal(E.spokenCall(E.newGame()), 'zero, zero, two'));
+
+t('serve positions: server switches sides on a point, partner serves second, right player starts after side out', () => {
+  let g = E.newGame();
+  let w = E.whereToStand(g); assert.equal(w.server.team, 0); assert.equal(w.server.player, 0); assert.equal(w.server.side, 'right');
+  assert.equal(w.receiver.player, 0); // receiver diagonal = their right-side player
+  g = E.rallyWonBy(g, 0); // point: server moves to the left
+  w = E.whereToStand(g); assert.equal(w.server.player, 0); assert.equal(w.server.side, 'left'); assert.equal(w.receiver.side, 'left'); assert.equal(w.receiver.player, 1);
+  g = E.rallyWonBy(g, 1); // 0-0-2 start: fault is a side out; team 1 right player serves
+  w = E.whereToStand(g); assert.equal(w.server.team, 1); assert.equal(w.server.player, 0); assert.equal(w.server.side, 'right');
+  g = E.rallyWonBy(g, 0); // first fault: partner serves from where they stand (left)
+  w = E.whereToStand(g); assert.equal(w.server.player, 1); assert.equal(w.server.side, 'left');
+  g = E.rallyWonBy(g, 1); // point for team 1: server and partner switch
+  w = E.whereToStand(g); assert.equal(w.server.player, 1); assert.equal(w.server.side, 'right');
+  g = E.undo(g); w = E.whereToStand(g); assert.equal(w.server.side, 'left');
+});
+t('after a side out the right-side player serves, and each team\'s starting player is on the right when its score is even', () => {
+  let g = E.newGame({ to: 99 }); const rnd = (() => { let x = 7; return () => (x = (x * 16807) % 2147483647) / 2147483647; })();
+  for (let i = 0; i < 400 && !g.over; i++) {
+    const before = g.server;
+    g = E.rallyWonBy(g, rnd() < .5 ? 0 : 1);
+    const w = E.whereToStand(g);
+    if (g.server !== before) assert.equal(w.server.side, 'right', `rally ${i}`);
+    for (const t of [0, 1]) assert.equal(g.pos[t][0] === 0, g.score[t] % 2 === 0, `rally ${i} team ${t}`);
+  }
+});
+t('rally scoring: receiving team serves from the side matching their score', () => {
+  let g = E.newGame({ rally: true });
+  g = E.rallyWonBy(g, 1); // team 1 now has 1 point (odd): left-side player serves
+  const w = E.whereToStand(g); assert.equal(w.server.team, 1); assert.equal(w.server.side, 'left');
+});
+t('mixed doubles: mixer prefers one man and one woman per team', () => {
+  const players = ['m', 'm', 'f', 'f', 'm', 'm', 'f', 'f'].map((g, i) => ({ id: 'x' + i, name: 'X' + i, level: 3, gender: g }));
+  const gender = Object.fromEntries(players.map(p => [p.id, p.gender]));
+  const r = E.mixerRound(players, 2, E.emptyHistory(), { seed: 4, gender });
+  for (const c of r.courts) for (const T of [c.a, c.b]) assert.notEqual(gender[T[0]], gender[T[1]]);
+});
+t('makeTeams pairs men with women and balances levels', () => {
+  const players = [['m', 5], ['m', 3], ['f', 4], ['f', 2]].map(([g, l], i) => ({ id: 'y' + i, level: l, gender: g }));
+  const teams = E.makeTeams(players, { balance: true, mixed: true });
+  const by = Object.fromEntries(players.map(p => [p.id, p]));
+  for (const t of teams) assert.notEqual(by[t.players[0]].gender, by[t.players[1]].gender);
+  const sums = teams.map(t => t.players.reduce((a, id) => a + by[id].level, 0));
+  assert.equal(sums[0], sums[1]);
+});
+t('paddle stack, 4 on 4 off: the court comes off and the next four go on', () => {
+  const ids = Array.from({ length: 10 }, (_, i) => 'p' + i);
+  let st = E.stackStart(ids, 2, { seed: 1, now: 0 });
+  assert.equal(st.queue.length, 2); assert.deepEqual(st.queue, ['p8', 'p9']);
+  const first = [...st.courts[0].a, ...st.courts[0].b];
+  st = E.stackFinish(st, 0, 0, { mode: 'all', now: 1 });
+  assert.equal(st.queue.length, 2);
+  const now = [...st.courts[0].a, ...st.courts[0].b];
+  assert.ok(now.includes('p8') && now.includes('p9'));
+  assert.equal(new Set([...E.onCourt(st), ...st.queue]).size, 10);
+  assert.ok(first.every(p => E.onCourt(st).includes(p) || st.queue.includes(p)));
+});
+t('paddle stack, winners stay: winners stay up to 2 wins, then all come off', () => {
+  const ids = Array.from({ length: 8 }, (_, i) => 'p' + i);
+  let st = E.stackStart(ids, 1, { seed: 2, now: 0 });
+  const W = [...st.courts[0].a];
+  st = E.stackFinish(st, 0, 0, { mode: 'winners', maxStay: 2 });
+  assert.deepEqual(st.courts[0].a, W); assert.equal(st.courts[0].streak, 1);
+  st = E.stackFinish(st, 0, 0, { mode: 'winners', maxStay: 2 });
+  assert.ok(!W.some(p => E.onCourt(st).includes(p)), 'winners came off after 2 wins');
+});
+t('paddle stack, winners stay: challengers who win stay on with a fresh streak', () => {
+  const ids = Array.from({ length: 8 }, (_, i) => 'p' + i);
+  let st = E.stackStart(ids, 1, { seed: 5, now: 0 });
+  st = E.stackFinish(st, 0, 0, { mode: 'winners', maxStay: 2 });
+  const challengers = [...st.courts[0].b];
+  st = E.stackFinish(st, 0, 1, { mode: 'winners', maxStay: 2 });
+  assert.deepEqual(st.courts[0].a, challengers); assert.equal(st.courts[0].streak, 1);
+});
+t('paddle stack: late arrivals join the line and fill an empty court', () => {
+  let st = E.stackStart(['a', 'b', 'c', 'd', 'e'], 2, { seed: 3 });
+  assert.equal(st.courts[1].a, null);
+  st = E.stackJoin(st, ['f', 'g', 'h']);
+  assert.ok(st.courts[1].a); assert.equal(st.queue.length, 0);
+});
+t('bracket: 6 teams get byes for the top 2 seeds and the champion comes through', () => {
+  let br = E.makeBracket(['t1', 't2', 't3', 't4', 't5', 't6']);
+  assert.equal(br.rounds.length, 3);
+  const byes = br.rounds[0].filter(m => m.bye).map(m => m.winner);
+  assert.deepEqual(byes.sort(), ['t1', 't2']);
+  br.rounds[0].forEach((m, i) => { if (!m.bye) br = E.setBracketScore(br, 0, i, [11, 5]); });
+  br.rounds[1].forEach((m, i) => { br = E.setBracketScore(br, 1, i, [11, 7]); });
+  br = E.setBracketScore(br, 2, 0, [9, 11]);
+  assert.ok(br.champion);
+  assert.equal(br.champion, br.rounds[2][0].b);
+});
+t('bracket: changing an early score clears the later match it fed', () => {
+  let br = E.makeBracket(['t1', 't2', 't3', 't4']);
+  br = E.setBracketScore(br, 0, 0, [11, 3]); br = E.setBracketScore(br, 0, 1, [11, 3]); br = E.setBracketScore(br, 1, 0, [11, 9]);
+  assert.ok(br.champion);
+  br = E.setBracketScore(br, 0, 0, [3, 11]);
+  assert.equal(br.champion, null); assert.equal(br.rounds[1][0].score, null);
+});
+t('career stats: best partner, nemesis and streak', () => {
+  const g = (a, b, s) => ({ a, b, score: s });
+  const games = [g(['A', 'B'], ['C', 'D'], [11, 5]), g(['A', 'B'], ['C', 'E'], [11, 7]), g(['A', 'C'], ['B', 'D'], [4, 11]), g(['A', 'E'], ['B', 'D'], [6, 11])];
+  const S = E.careerStats(games);
+  assert.equal(S.A.played, 4); assert.equal(S.A.won, 2); assert.equal(S.A.bestStreak, 2);
+  assert.equal(S.A.bestPartner.id, 'B'); assert.ok(['B', 'D'].includes(S.A.nemesis.id));
+  assert.equal(E.bestDuos(games)[0].pair.join(), 'A,B');
+});
 console.log(`\n${n} engine tests passed`);
