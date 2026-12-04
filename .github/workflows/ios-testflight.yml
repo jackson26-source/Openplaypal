@@ -1,0 +1,177 @@
+name: Build and upload Open Play Pal to TestFlight
+
+# Runs on GitHub's macOS runners. No Mac needed.
+# Run it by hand from the Actions tab, or push a version bump to main.
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['package.json']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select latest stable Xcode
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Unit tests (open play engine)
+        run: node test/engine.test.mjs
+
+      # Fails fast (before the 3 minute archive) if the App Store Connect API
+      # key secrets don't work. Prints only fingerprints, never secret values.
+      - name: Check App Store Connect API key
+        env:
+          API_KEY_ID: ${{ secrets.APPSTORE_API_KEY_ID }}
+          API_ISSUER_ID: ${{ secrets.APPSTORE_API_ISSUER_ID }}
+          API_PRIVATE_KEY_BASE64: ${{ secrets.APPSTORE_API_PRIVATE_KEY_BASE64 }}
+        run: |
+          echo "$API_PRIVATE_KEY_BASE64" | base64 --decode > "$RUNNER_TEMP/key.p8"
+          echo "key id length: ${#API_KEY_ID} (expect 10), issuer length: ${#API_ISSUER_ID} (expect 36; extra = pasted line breaks, trimmed later)"
+          echo "key file sha256 prefix: $(shasum -a 256 "$RUNNER_TEMP/key.p8" | cut -c1-16) (expect 5e23509894fe171d)"
+          head -1 "$RUNNER_TEMP/key.p8" | grep -q "BEGIN PRIVATE KEY" || { echo "::error::APPSTORE_API_PRIVATE_KEY_BASE64 does not decode to a .p8 key"; exit 1; }
+          python3 -m pip install --quiet --break-system-packages pyjwt cryptography 2>/dev/null || python3 -m pip install --quiet pyjwt cryptography
+          CODE=$(python3 - <<'PY'
+          import jwt, time, os, urllib.request, urllib.error
+          key = open(os.environ['RUNNER_TEMP'] + '/key.p8').read()
+          now = int(time.time())
+          tok = jwt.encode({'iss': os.environ['API_ISSUER_ID'].strip(), 'iat': now, 'exp': now + 600, 'aud': 'appstoreconnect-v1'},
+                           key, algorithm='ES256', headers={'kid': os.environ['API_KEY_ID'].strip(), 'typ': 'JWT'})
+          req = urllib.request.Request('https://api.appstoreconnect.apple.com/v1/apps?limit=1', headers={'Authorization': 'Bearer ' + tok})
+          try:
+              print(urllib.request.urlopen(req).status)
+          except urllib.error.HTTPError as e:
+              print(e.code)
+          PY
+          )
+          echo "App Store Connect API answered: $CODE"
+          [ "$CODE" = "200" ] || { echo "::error::App Store Connect rejected the API key (HTTP $CODE). Re-check APPSTORE_API_KEY_ID, APPSTORE_API_ISSUER_ID and APPSTORE_API_PRIVATE_KEY_BASE64."; exit 1; }
+
+      - name: Install JS dependencies
+        run: npm install
+
+      - name: Add + sync the iOS platform
+        run: |
+          npx cap add ios
+          npx cap sync ios
+
+      - name: Apply app icon
+        run: |
+          for f in ios/App/App/Assets.xcassets/AppIcon.appiconset/*.png; do
+            cp AppIcon/icon-1024.png "$f"
+          done
+
+      - name: Configure Xcode project (bundle ID, signing, version)
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          BUILD_NUMBER: ${{ github.run_number }}
+        run: |
+          gem install xcodeproj --no-document
+          ruby scripts/configure_ios_project.rb
+
+      - name: CocoaPods
+        working-directory: ios/App
+        run: pod install
+
+      - name: Import signing certificate + provisioning profile
+        env:
+          CERT_P12_BASE64: ${{ secrets.IOS_DIST_CERT_P12_BASE64 }}
+          CERT_PASSWORD: ${{ secrets.IOS_DIST_CERT_PASSWORD }}
+          APP_PROFILE_BASE64: ${{ secrets.IOS_APP_PROVISION_PROFILE_BASE64 }}
+        run: |
+          KEYCHAIN_PATH="$RUNNER_TEMP/signing.keychain-db"
+          KEYCHAIN_PASSWORD="$(uuidgen)"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          echo "$CERT_P12_BASE64" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -P "$CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security list-keychain -d user -s "$KEYCHAIN_PATH" $(security list-keychains -d user | sed 's/"//g')
+          mkdir -p ~/Library/MobileDevice/Provisioning\ Profiles
+          echo "$APP_PROFILE_BASE64" | base64 --decode > "$HOME/Library/MobileDevice/Provisioning Profiles/app.mobileprovision"
+          security find-identity -v -p codesigning "$KEYCHAIN_PATH" || true
+          security cms -D -i "$HOME/Library/MobileDevice/Provisioning Profiles/app.mobileprovision" > "$RUNNER_TEMP/app_profile.plist" 2>/dev/null || echo "FAILED TO DECODE app.mobileprovision"
+
+      - name: Validate signing setup
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          P="$RUNNER_TEMP/app_profile.plist"
+          if [ ! -s "$P" ]; then echo "::error::IOS_APP_PROVISION_PROFILE_BASE64 is not a valid base64 .mobileprovision"; exit 1; fi
+          TEAM=$(/usr/libexec/PlistBuddy -c "Print :TeamIdentifier:0" "$P")
+          APPID=$(/usr/libexec/PlistBuddy -c "Print :Entitlements:application-identifier" "$P")
+          NAME=$(/usr/libexec/PlistBuddy -c "Print :Name" "$P")
+          echo "Profile: $NAME | team $TEAM | $APPID"
+          [ "$TEAM" = "$APPLE_TEAM_ID" ] || { echo "::error::Profile team $TEAM != APPLE_TEAM_ID $APPLE_TEAM_ID"; exit 1; }
+          [ "${APPID#*.}" = "dev.macless.paddleparty" ] || { echo "::error::Profile is for ${APPID#*.}, expected dev.macless.paddleparty"; exit 1; }
+          [ "$NAME" = "Paddle Party App Store" ] || { echo "::error::Profile name is '$NAME', expected 'Paddle Party App Store'"; exit 1; }
+
+      - name: Archive
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          xcodebuild -workspace ios/App/App.xcworkspace \
+            -scheme App \
+            -configuration Release \
+            -archivePath "$RUNNER_TEMP/OpenPlayPal.xcarchive" \
+            -destination "generic/platform=iOS" \
+            CODE_SIGN_STYLE=Manual \
+            CODE_SIGN_IDENTITY="Apple Distribution" \
+            DEVELOPMENT_TEAM="$APPLE_TEAM_ID" \
+            archive
+
+      - name: Write export options (export + upload in one step)
+        run: |
+          cat > "$RUNNER_TEMP/ExportOptions.plist" << EOF2
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+              <key>method</key><string>app-store-connect</string>
+              <key>destination</key><string>upload</string>
+              <key>teamID</key><string>${{ secrets.APPLE_TEAM_ID }}</string>
+              <key>signingStyle</key><string>manual</string>
+              <key>uploadSymbols</key><true/>
+              <key>provisioningProfiles</key>
+              <dict>
+                  <key>dev.macless.paddleparty</key><string>Paddle Party App Store</string>
+              </dict>
+          </dict>
+          </plist>
+          EOF2
+
+      # xcodebuild uploads straight to App Store Connect with the API key.
+      # (altool in Xcode 26 returned 401 with the same key that the API
+      # check above proves is valid, so it is no longer used.)
+      - name: Export and upload to TestFlight
+        env:
+          API_KEY_ID: ${{ secrets.APPSTORE_API_KEY_ID }}
+          API_ISSUER_ID: ${{ secrets.APPSTORE_API_ISSUER_ID }}
+          API_PRIVATE_KEY_BASE64: ${{ secrets.APPSTORE_API_PRIVATE_KEY_BASE64 }}
+        run: |
+          # Pasted secrets can carry a trailing line break; trim it.
+          API_KEY_ID=$(printf '%s' "$API_KEY_ID" | tr -d '[:space:]')
+          API_ISSUER_ID=$(printf '%s' "$API_ISSUER_ID" | tr -d '[:space:]')
+          KEY_PATH="$RUNNER_TEMP/AuthKey_${API_KEY_ID}.p8"
+          echo "$API_PRIVATE_KEY_BASE64" | base64 --decode > "$KEY_PATH"
+          xcodebuild -exportArchive \
+            -archivePath "$RUNNER_TEMP/OpenPlayPal.xcarchive" \
+            -exportPath "$RUNNER_TEMP/export" \
+            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$KEY_PATH" \
+            -authenticationKeyID "$API_KEY_ID" \
+            -authenticationKeyIssuerID "$API_ISSUER_ID"
