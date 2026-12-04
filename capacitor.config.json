@@ -1,0 +1,6 @@
+{
+  "appId": "dev.macless.paddleparty",
+  "appName": "Open Play Pal",
+  "webDir": "www",
+  "ios": { "contentInset": "never" }
+}
