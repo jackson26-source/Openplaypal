@@ -873,8 +873,22 @@ function openCaller(c) {
   document.body.dataset.screen = 'caller';
   document.body.classList.remove('pushed');
   stopTimerLoop();
-  saveLive(); renderCaller(); speak();
+  saveLive(); renderCaller(); speak(); liveStart();
 }
+// ---------- Lock Screen / Dynamic Island / Apple Watch live score ----------
+function liveState() {
+  return { scoreA: game.score[0], scoreB: game.score[1], call: E.call(game), serving: game.server,
+    serverLabel: game.rally || game.singles ? 'Serving' : `Server ${game.serverNum}`, over: !!game.over, winner: game.over ? game.winner : -1 };
+}
+function liveTitle() {
+  if (ctx.bracket) { const s = state.sessions.find(x => x.id === ctx.sessionId); return s ? E.roundName(ctx.bracket.r, s.bracket.rounds.length) : 'Playoffs'; }
+  if (ctx.sessionId) { const s = state.sessions.find(x => x.id === ctx.sessionId); const n = ctx.stack ? s?.stack.courts[ctx.court]?.court : ctx.court + 1; return `Court ${n || ''}`.trim(); }
+  return 'Quick game';
+}
+function liveStart() { const p = native('LiveScore'); if (!p) return; p.start({ teamA: ctx.names[0], teamB: ctx.names[1], title: liveTitle(), target: game.to, ...liveState() }).catch(() => {}); }
+function liveUpdate() { const p = native('LiveScore'); if (!p) return; (game.over ? p.end({ keep: true, ...liveState() }) : p.update(liveState())).catch(() => {}); }
+function liveEnd() { const p = native('LiveScore'); if (!p) return; p.end({ keep: false }).catch(() => {}); }
+
 // Keep a game in progress if the phone locks or the app is closed mid-game.
 function saveLive() { state.live = { game, ctx }; save(); }
 function clearLive() { if (state.live) { delete state.live; save(); } }
@@ -934,24 +948,24 @@ function renderCaller() {
       <button class="btn plain" id="undo2" type="button">Undo last rally</button></div></div>` : ''}`;
   const tap = (team) => {
     const before = game.score[team];
-    game = E.rallyWonBy(game, team); tick(game.over); saveLive(); renderCaller(); speak();
+    game = E.rallyWonBy(game, team); tick(game.over); saveLive(); renderCaller(); speak(); liveUpdate();
     if (game.score[team] !== before) { const el = view.querySelector(team ? '#tb' : '#ta'); void el.offsetWidth; el.classList.add('bump'); setTimeout(() => el.classList.remove('bump'), 140); }
   };
   view.querySelector('#ta').onclick = () => tap(0);
   view.querySelector('#tb').onclick = () => tap(1);
-  view.querySelector('#undo').onclick = () => { game = E.undo(game); tick(); saveLive(); renderCaller(); speak(); };
+  view.querySelector('#undo').onclick = () => { const wasOver = game.over; game = E.undo(game); tick(); saveLive(); renderCaller(); speak(); if (wasOver) liveStart(); else liveUpdate(); };
   view.querySelector('#voice').onclick = () => { state.voice = !state.voice; save(); renderCaller(); };
   view.querySelector('#map').onclick = () => { state.showCourt = state.showCourt === false; save(); renderCaller(); };
-  view.querySelector('#close').onclick = () => { try { speechSynthesis.cancel(); } catch (e) { /* none */ } ctx.sessionId ? go('session') : go('home'); };
-  const fs = view.querySelector('#fs'); if (fs) fs.onclick = () => { game = { ...game, server: 1 - game.server, sp: game.pos[1 - game.server][0] }; saveLive(); renderCaller(); speak(); };
+  view.querySelector('#close').onclick = () => { try { speechSynthesis.cancel(); } catch (e) { /* none */ } if (!game.over) liveEnd(); ctx.sessionId ? go('session') : go('home'); };
+  const fs = view.querySelector('#fs'); if (fs) fs.onclick = () => { game = { ...game, server: 1 - game.server, sp: game.pos[1 - game.server][0] }; saveLive(); renderCaller(); speak(); liveUpdate(); };
   if (!g.history.length) view.querySelectorAll('.spot').forEach(el => el.onclick = (e) => {
     e.stopPropagation();
     const t = Number(el.dataset.team);
     const pos = game.pos.map(p => [...p]); pos[t] = [pos[t][1], pos[t][0]];
     game = { ...game, pos, sp: t === game.server ? pos[t][0] : game.sp }; saveLive(); renderCaller();
   });
-  const u2 = view.querySelector('#undo2'); if (u2) u2.onclick = () => { game = E.undo(game); saveLive(); renderCaller(); };
-  const ag = view.querySelector('#again'); if (ag) ag.onclick = () => { game = E.newGame({ to: game.to, rally: game.rally }); saveLive(); renderCaller(); speak(); };
+  const u2 = view.querySelector('#undo2'); if (u2) u2.onclick = () => { game = E.undo(game); saveLive(); renderCaller(); liveStart(); };
+  const ag = view.querySelector('#again'); if (ag) ag.onclick = () => { game = E.newGame({ to: game.to, rally: game.rally }); saveLive(); renderCaller(); speak(); liveStart(); };
   const sg = view.querySelector('#savegame');
   if (sg) sg.onclick = () => {
     const s = state.sessions.find(x => x.id === ctx.sessionId);
@@ -975,5 +989,5 @@ function renderCaller() {
 if (state.live && state.live.game && !state.live.game.over) {
   game = state.live.game; screen = 'caller'; ctx = state.live.ctx;
   if (!game.pos) game.pos = [[0, 1], [0, 1]];
-  document.body.dataset.screen = 'caller'; renderCaller();
+  document.body.dataset.screen = 'caller'; renderCaller(); liveStart();
 } else go(session() ? 'session' : 'home');
