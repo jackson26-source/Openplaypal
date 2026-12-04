@@ -90,6 +90,7 @@ jobs:
           CERT_P12_BASE64: ${{ secrets.IOS_DIST_CERT_P12_BASE64 }}
           CERT_PASSWORD: ${{ secrets.IOS_DIST_CERT_PASSWORD }}
           APP_PROFILE_BASE64: ${{ secrets.IOS_APP_PROVISION_PROFILE_BASE64 }}
+          EXT_PROFILE_BASE64: ${{ secrets.IOS_EXT_PROVISION_PROFILE_BASE64 }}
         run: |
           KEYCHAIN_PATH="$RUNNER_TEMP/signing.keychain-db"
           KEYCHAIN_PASSWORD="$(uuidgen)"
@@ -104,6 +105,8 @@ jobs:
           echo "$APP_PROFILE_BASE64" | base64 --decode > "$HOME/Library/MobileDevice/Provisioning Profiles/app.mobileprovision"
           security find-identity -v -p codesigning "$KEYCHAIN_PATH" || true
           security cms -D -i "$HOME/Library/MobileDevice/Provisioning Profiles/app.mobileprovision" > "$RUNNER_TEMP/app_profile.plist" 2>/dev/null || echo "FAILED TO DECODE app.mobileprovision"
+          echo "$EXT_PROFILE_BASE64" | base64 --decode > "$HOME/Library/MobileDevice/Provisioning Profiles/ext.mobileprovision"
+          security cms -D -i "$HOME/Library/MobileDevice/Provisioning Profiles/ext.mobileprovision" > "$RUNNER_TEMP/ext_profile.plist" 2>/dev/null || echo "FAILED TO DECODE ext.mobileprovision"
 
       - name: Validate signing setup
         env:
@@ -118,6 +121,12 @@ jobs:
           [ "$TEAM" = "$APPLE_TEAM_ID" ] || { echo "::error::Profile team $TEAM != APPLE_TEAM_ID $APPLE_TEAM_ID"; exit 1; }
           [ "${APPID#*.}" = "dev.macless.paddleparty" ] || { echo "::error::Profile is for ${APPID#*.}, expected dev.macless.paddleparty"; exit 1; }
           [ "$NAME" = "Paddle Party App Store" ] || { echo "::error::Profile name is '$NAME', expected 'Paddle Party App Store'"; exit 1; }
+          E="$RUNNER_TEMP/ext_profile.plist"
+          if [ ! -s "$E" ]; then echo "::error::IOS_EXT_PROVISION_PROFILE_BASE64 is missing or not a valid base64 .mobileprovision (live score extension)"; exit 1; fi
+          EAPPID=$(/usr/libexec/PlistBuddy -c "Print :Entitlements:application-identifier" "$E")
+          ENAME=$(/usr/libexec/PlistBuddy -c "Print :Name" "$E")
+          echo "Extension profile: $ENAME | $EAPPID"
+          [ "${EAPPID#*.}" = "dev.macless.paddleparty.LiveScore" ] || { echo "::error::Extension profile is for ${EAPPID#*.}, expected dev.macless.paddleparty.LiveScore"; exit 1; }
 
       - name: Archive
         env:
@@ -148,6 +157,7 @@ jobs:
               <key>provisioningProfiles</key>
               <dict>
                   <key>dev.macless.paddleparty</key><string>Paddle Party App Store</string>
+                  <key>dev.macless.paddleparty.LiveScore</key><string>Open Play Pal LiveScore App Store</string>
               </dict>
           </dict>
           </plist>
