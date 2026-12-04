@@ -59,6 +59,7 @@ export function mixerRound(players, courts, history = emptyHistory(), opts = {})
       let cost = partnerCost(A[0], A[1]) * 10 + partnerCost(B[0], B[1]) * 10;
       for (const x of A) for (const y of B) cost += oppCost(x, y) * 2;
       if (opts.balance) cost += Math.abs(level[A[0]] + level[A[1]] - level[B[0]] - level[B[1]]) * 4;
+      if (opts.gender) for (const T of [A, B]) { const g1 = opts.gender[T[0]], g2 = opts.gender[T[1]]; if (g1 && g2 && g1 === g2) cost += 30; }
       if (!best || cost < best.cost) best = { cost, a: A, b: B };
     }
     if (opts.groupByLevel) {
@@ -148,7 +149,7 @@ export function standings(players, rounds) {
     const [sa, sb] = c.score.map(Number);
     for (const [team, us, them] of [[c.a, sa, sb], [c.b, sb, sa]]) for (const p of team) {
       const row = rows[p]; if (!row) continue;
-      row.played++; row.pf += us; row.pa += them; if (us > them) row.won++; else if (us < them) row.lost++;
+      row.played++; if (!c.noPoints) { row.pf += us; row.pa += them; } if (us > them) row.won++; else if (us < them) row.lost++;
     }
   }
   return Object.values(rows).map(r => ({ ...r, diff: r.pf - r.pa, pct: r.played ? r.won / r.played : 0 }))
@@ -159,24 +160,37 @@ export function standings(players, rounds) {
 // Traditional side-out doubles: only the serving team scores; each team gets two servers,
 // except the very first service turn of the game ("0-0-2"). Rally scoring: every rally scores.
 export function newGame(opts = {}) {
+  const server = opts.firstServer ?? 0;
   return {
     to: Number(opts.to) || 11, winBy: opts.winBy ?? 2, rally: !!opts.rally, singles: !!opts.singles,
-    score: [0, 0], server: opts.firstServer ?? 0, serverNum: opts.singles ? 1 : 2, over: false, winner: null, history: [],
+    score: [0, 0], server, serverNum: opts.singles ? 1 : 2, over: false, winner: null, history: [],
+    // Who stands where. pos[team] = [player on the right, player on the left] (0 and 1 are the
+    // two players of that team as listed). sp = which player of the serving team is serving.
+    pos: [[0, 1], [0, 1]], sp: 0,
   };
 }
+const snapshot = (g) => ({ score: [...g.score], server: g.server, serverNum: g.serverNum, pos: g.pos.map(p => [...p]), sp: g.sp });
 export function rallyWonBy(g, team) {
   if (g.over) return g;
-  const prev = { score: [...g.score], server: g.server, serverNum: g.serverNum };
-  const n = { ...g, score: [...g.score], history: [...g.history, prev] };
+  const n = { ...g, score: [...g.score], pos: (g.pos || [[0, 1], [0, 1]]).map(p => [...p]), sp: g.sp ?? 0, history: [...g.history, snapshot({ ...g, pos: g.pos || [[0, 1], [0, 1]], sp: g.sp ?? 0 })] };
+  const swap = (t) => { n.pos[t] = [n.pos[t][1], n.pos[t][0]]; };
   if (n.rally) {
     n.score[team]++;
-    if (team !== n.server) { n.server = team; n.serverNum = 1; }
+    if (team === n.server) { if (!n.singles) swap(team); }
+    else {
+      n.server = team; n.serverNum = 1;
+      // the player on the side that matches the new score (even = right) serves
+      n.sp = n.singles ? 0 : n.pos[team][n.score[team] % 2 === 0 ? 0 : 1];
+    }
   } else if (team === n.server) {
     n.score[team]++;
+    if (!n.singles) swap(team);                  // server and partner switch sides, same server
   } else if (n.singles || n.serverNum === 2) {
-    n.server = 1 - n.server; n.serverNum = 1;   // side out
+    n.server = 1 - n.server; n.serverNum = 1;    // side out: the player on the right serves first
+    n.sp = n.singles ? 0 : n.pos[n.server][0];
   } else {
-    n.serverNum = 2;                             // second server
+    n.serverNum = 2;                             // second server: partner serves from where they stand
+    n.sp = 1 - n.sp;
   }
   const [a, b] = n.score;
   if ((a >= n.to || b >= n.to) && Math.abs(a - b) >= n.winBy) { n.over = true; n.winner = a > b ? 0 : 1; }
@@ -185,7 +199,19 @@ export function rallyWonBy(g, team) {
 export function undo(g) {
   if (!g.history.length) return g;
   const prev = g.history[g.history.length - 1];
-  return { ...g, ...prev, score: [...prev.score], history: g.history.slice(0, -1), over: false, winner: null };
+  return { ...g, ...prev, score: [...prev.score], pos: prev.pos.map(p => [...p]), history: g.history.slice(0, -1), over: false, winner: null };
+}
+// Where everyone stands for the next serve. Sides are from each player's own view, facing the net.
+// The serve goes diagonally, so the receiver is on the same side (their right if the server is on theirs).
+export function whereToStand(g) {
+  const pos = g.pos || [[0, 1], [0, 1]];
+  const t = g.server, r = 1 - t;
+  if (g.singles) {
+    const side = g.score[t] % 2 === 0 ? 'right' : 'left';
+    return { server: { team: t, player: 0, side }, receiver: { team: r, player: 0, side }, pos };
+  }
+  const side = pos[t][0] === g.sp ? 'right' : 'left';
+  return { server: { team: t, player: g.sp, side }, receiver: { team: r, player: pos[r][side === 'right' ? 0 : 1], side }, pos };
 }
 // What the server says out loud: serving team's score, receiving team's score, server number.
 export function call(g) {
@@ -197,4 +223,183 @@ const WORDS = ['zero', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'e
 export function spokenCall(g) {
   const parts = call(g).split('-').map(n => WORDS[Number(n)] ?? n);
   return parts.join(', ');
+}
+
+// ---------- mixed doubles pairs ----------
+// Pairs one man with one woman where possible. With balance, strongest pairs with weakest of the
+// other group so team levels come out even. Whoever is left over pairs up among themselves.
+export function makeTeams(players, { balance = false, mixed = false, rnd = Math.random } = {}) {
+  const lv = (p) => Number(p.level) || 3;
+  const shuffled = shuffle(players, rnd);
+  const pairs = [];
+  let rest = shuffled;
+  if (mixed) {
+    const men = shuffled.filter(p => p.gender === 'm'), women = shuffled.filter(p => p.gender === 'f');
+    const k = Math.min(men.length, women.length);
+    const M = balance ? [...men].sort((a, b) => lv(b) - lv(a)) : men, W = balance ? [...women].sort((a, b) => lv(a) - lv(b)) : women;
+    for (let i = 0; i < k; i++) pairs.push([M[i], W[i]]);
+    const used = new Set(pairs.flat().map(p => p.id));
+    rest = shuffled.filter(p => !used.has(p.id));
+  }
+  const order = balance ? [...rest].sort((a, b) => lv(b) - lv(a)) : rest;
+  if (balance) { for (let i = 0, j = order.length - 1; i < j; i++, j--) pairs.push([order[i], order[j]]); }
+  else for (let i = 0; i + 1 < order.length; i += 2) pairs.push([order[i], order[i + 1]]);
+  return pairs.map((p, i) => ({ id: 't' + i, players: p.map(x => x.id) }));
+}
+
+// ---------- paddle stack (the paddles on the fence) ----------
+// Players queue in arrival order. When a court's game ends:
+//  mode 'all'     : all four come off to the back of the line, the next four go on ("4 on, 4 off").
+//  mode 'winners' : winners stay on (up to maxStay wins in a row), losers go to the back, the next two challenge.
+function splitFour(four, gender) {
+  if (gender) {
+    const [p, q, r, s] = four;
+    for (const [A, B] of [[[p, q], [r, s]], [[p, r], [q, s]], [[p, s], [q, r]]]) {
+      const ok = (T) => !(gender[T[0]] && gender[T[1]] && gender[T[0]] === gender[T[1]]);
+      if (ok(A) && ok(B)) return { a: A, b: B };
+    }
+  }
+  return { a: [four[0], four[1]], b: [four[2], four[3]] };
+}
+export function stackStart(ids, courts, opts = {}) {
+  const rnd = makeRng(opts.seed ?? Math.floor(Math.random() * 2 ** 31));
+  const st = { courts: Array.from({ length: courts }, (_, i) => ({ court: i + 1, a: null, b: null, streak: 0, startedAt: null })), queue: [...ids], played: 0 };
+  return stackFill(st, { ...opts, rnd });
+}
+export function stackFill(st, opts = {}) {
+  const rnd = opts.rnd || Math.random;
+  const n = { ...st, courts: st.courts.map(c => ({ ...c })), queue: [...st.queue] };
+  for (const c of n.courts) {
+    if (c.a) continue;
+    if (n.queue.length < 4) break;
+    const four = n.queue.splice(0, 4);
+    const mixed = shuffle(four, rnd);
+    Object.assign(c, splitFour(mixed, opts.gender), { streak: 0, startedAt: opts.now ?? Date.now() });
+  }
+  return n;
+}
+export function stackFinish(st, i, winnerSide, opts = {}) {
+  const mode = opts.mode || 'all', maxStay = opts.maxStay ?? 2;
+  const n = { ...st, courts: st.courts.map(c => ({ ...c })), queue: [...st.queue], played: (st.played || 0) + 1 };
+  const c = n.courts[i];
+  if (!c.a) return st;
+  const W = winnerSide === 0 ? c.a : c.b, L = winnerSide === 0 ? c.b : c.a;
+  const streak = (winnerSide === 0 ? c.streak : 0) + 1;   // challengers who win start a new streak
+  if (mode === 'winners' && streak < maxStay && n.queue.length >= 2) {
+    n.queue.push(...L);
+    const challengers = n.queue.splice(0, 2);
+    Object.assign(c, { a: [...W], b: challengers, streak, startedAt: opts.now ?? Date.now() });
+    return n;
+  }
+  n.queue.push(...W, ...L);
+  Object.assign(c, { a: null, b: null, streak: 0, startedAt: null });
+  return stackFill(n, opts);
+}
+export function stackJoin(st, ids, opts = {}) { return stackFill({ ...st, queue: [...st.queue, ...ids.filter(id => !st.queue.includes(id))] }, opts); }
+export function stackLeave(st, ids) { return { ...st, queue: st.queue.filter(id => !ids.includes(id)) }; }
+export const onCourt = (st) => st.courts.flatMap(c => c.a ? [...c.a, ...c.b] : []);
+
+// ---------- elimination bracket ----------
+// Standard seeding so the top seeds meet last (1 v 8, 4 v 5, 2 v 7, 3 v 6), byes for the top seeds.
+export function seedOrder(size) {
+  let order = [1];
+  while (order.length < size) { const m = order.length * 2 + 1; order = order.flatMap(s => [s, m - s]); }
+  return order;
+}
+export function makeBracket(seededTeamIds) {
+  const k = seededTeamIds.length;
+  let size = 1; while (size < k) size *= 2;
+  const order = seedOrder(Math.max(2, size));
+  const first = [];
+  for (let i = 0; i < order.length; i += 2) {
+    const a = seededTeamIds[order[i] - 1] ?? null, b = seededTeamIds[order[i + 1] - 1] ?? null;
+    first.push({ a, b, seeds: [order[i], order[i + 1]], score: null, winner: null });
+  }
+  const rounds = [first];
+  while (rounds[rounds.length - 1].length > 1) rounds.push(Array.from({ length: rounds[rounds.length - 1].length / 2 }, () => ({ a: null, b: null, score: null, winner: null })));
+  return advanceBracket({ rounds });
+}
+// Recompute winners and who plays whom from the scores entered so far.
+export function advanceBracket(br) {
+  const rounds = br.rounds.map(r => r.map(m => ({ ...m })));
+  for (let r = 0; r < rounds.length; r++) {
+    for (let m = 0; m < rounds[r].length; m++) {
+      const x = rounds[r][m];
+      if (r > 0) {
+        const fa = rounds[r - 1][m * 2], fb = rounds[r - 1][m * 2 + 1];
+        const na = fa.winner, nb = fb.winner;
+        if (na !== x.a || nb !== x.b) { x.a = na; x.b = nb; x.score = null; }
+        x.feedersDone = (fa.winner !== null || (fa.a === null && fa.b === null)) && (fb.winner !== null || (fb.a === null && fb.b === null));
+      } else x.feedersDone = true;
+      x.winner = null; x.bye = false;
+      if (x.a && x.b && x.score && x.score[0] !== x.score[1]) x.winner = x.score[0] > x.score[1] ? x.a : x.b;
+      else if (x.feedersDone && (x.a || x.b) && !(x.a && x.b)) { x.winner = x.a || x.b; x.bye = true; }
+    }
+  }
+  const last = rounds[rounds.length - 1][0];
+  return { rounds, champion: last.winner };
+}
+export function setBracketScore(br, r, m, score) {
+  const rounds = br.rounds.map(x => x.map(y => ({ ...y })));
+  rounds[r][m].score = score;
+  return advanceBracket({ rounds });
+}
+export function roundName(r, total) {
+  const left = total - r;
+  return left === 1 ? 'Final' : left === 2 ? 'Semifinals' : left === 3 ? 'Quarterfinals' : `Round ${r + 1}`;
+}
+
+// ---------- team standings (fixed teams) ----------
+export function teamStandings(teams, rounds) {
+  const rows = Object.fromEntries(teams.map(t => [t.id, { id: t.id, players: t.players, played: 0, won: 0, lost: 0, pf: 0, pa: 0 }]));
+  for (const r of rounds) for (const c of r.courts) {
+    if (!c.score || !c.teams) continue;
+    const [sa, sb] = c.score.map(Number);
+    for (const [tid, us, them] of [[c.teams[0], sa, sb], [c.teams[1], sb, sa]]) {
+      const row = rows[tid]; if (!row) continue;
+      row.played++; if (!c.noPoints) { row.pf += us; row.pa += them; } if (us > them) row.won++; else if (us < them) row.lost++;
+    }
+  }
+  return Object.values(rows).map(r => ({ ...r, diff: r.pf - r.pa })).sort((x, y) => y.won - x.won || y.diff - x.diff || y.pf - x.pf);
+}
+
+// ---------- season stats across sessions ----------
+// games: [{ a:[ids], b:[ids], score:[x,y], at }] in time order.
+export function careerStats(games) {
+  const S = {};
+  const row = (id) => (S[id] ||= { id, played: 0, won: 0, lost: 0, pf: 0, pa: 0, partners: {}, opponents: {}, streak: 0, bestStreak: 0 });
+  for (const g of games) {
+    if (!g.score || g.score[0] === g.score[1]) continue;
+    const [sa, sb] = g.score.map(Number);
+    for (const [team, them, us, op] of [[g.a, g.b, sa, sb], [g.b, g.a, sb, sa]]) {
+      const won = us > op;
+      for (const p of team) {
+        const s = row(p);
+        s.played++; if (!g.noPoints) { s.pf += us; s.pa += op; }
+        if (won) { s.won++; s.streak++; s.bestStreak = Math.max(s.bestStreak, s.streak); } else { s.lost++; s.streak = 0; }
+        for (const q of team) if (q !== p) { const x = (s.partners[q] ||= { g: 0, w: 0 }); x.g++; if (won) x.w++; }
+        for (const q of them) { const x = (s.opponents[q] ||= { g: 0, l: 0 }); x.g++; if (!won) x.l++; }
+      }
+    }
+  }
+  for (const s of Object.values(S)) {
+    s.diff = s.pf - s.pa; s.pct = s.played ? s.won / s.played : 0;
+    const bp = Object.entries(s.partners).filter(([, x]) => x.g >= 2).sort((a, b) => b[1].w - a[1].w || (b[1].w / b[1].g) - (a[1].w / a[1].g))[0];
+    s.bestPartner = bp && bp[1].w ? { id: bp[0], ...bp[1] } : null;
+    const nm = Object.entries(s.opponents).filter(([, x]) => x.g >= 2).sort((a, b) => b[1].l - a[1].l)[0];
+    s.nemesis = nm && nm[1].l ? { id: nm[0], ...nm[1] } : null;
+  }
+  return S;
+}
+// Best pairs overall: most wins together (min 2 games together).
+export function bestDuos(games, min = 2) {
+  const P = {};
+  for (const g of games) {
+    if (!g.score || g.score[0] === g.score[1]) continue;
+    for (const [team, won] of [[g.a, g.score[0] > g.score[1]], [g.b, g.score[1] > g.score[0]]]) {
+      if (team.length < 2) continue;
+      const k = pairKey(team[0], team[1]); const x = (P[k] ||= { pair: [...team].sort(), g: 0, w: 0 }); x.g++; if (won) x.w++;
+    }
+  }
+  return Object.values(P).filter(x => x.g >= min).sort((a, b) => b.w - a.w || (b.w / b.g) - (a.w / a.g));
 }
