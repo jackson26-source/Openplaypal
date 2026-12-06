@@ -71,7 +71,7 @@ struct CallLine: View {
             } else {
                 Text(state.call).font(.system(.title3, design: .rounded).weight(.heavy)).monospacedDigit().foregroundStyle(ball)
                 Spacer()
-                Text("\(state.serverLabel) · to \(attributes.target)").font(.caption.weight(.semibold)).foregroundStyle(.white.opacity(0.7))
+                Text(state.serverLabel.isEmpty ? "Game to \(attributes.target)" : "\(state.serverLabel) · to \(attributes.target)").font(.caption.weight(.semibold)).foregroundStyle(.white.opacity(0.7))
             }
         }
     }
