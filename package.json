@@ -1,6 +1,6 @@
 {
   "name": "openplaypal",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "private": true,
   "type": "module",
   "scripts": {
@@ -12,7 +12,8 @@
     "@capacitor/android": "^7.0.0",
     "@capacitor/share": "^7.0.0",
     "@capacitor/haptics": "^7.0.0",
-    "@capacitor/filesystem": "^7.0.0"
+    "@capacitor/filesystem": "^7.0.0",
+    "@capacitor-community/in-app-review": "^7.1.0"
   },
   "devDependencies": {
     "@capacitor/cli": "^7.0.0"
