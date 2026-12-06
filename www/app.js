@@ -90,6 +90,22 @@ const native = (name) => {
     return plugins[name] ||= (window.Capacitor.registerPlugin?.(name) || window.Capacitor.Plugins?.[name] || null);
   } catch (e) { return null; }
 };
+
+// App Store review prompt. iOS decides whether the sheet shows (max 3 times a year); we only ask after a good moment.
+const APP_STORE_ID = '6842295508';
+function askForReview(minWins = 2) {
+  try {
+    const k = 'openplaypal.review';
+    const r = JSON.parse(localStorage.getItem(k) || '{}');
+    r.wins = (r.wins || 0) + 1;
+    if (r.wins >= minWins && (!r.last || Date.now() - r.last > 120 * 86400000)) {
+      const p = native('InAppReview');
+      if (p && p.requestReview) { r.last = Date.now(); setTimeout(() => p.requestReview().catch(() => {}), 1500); }
+    }
+    localStorage.setItem(k, JSON.stringify(r));
+  } catch (e) {}
+}
+const openWriteReview = () => { location.href = `https://apps.apple.com/app/id${APP_STORE_ID}?action=write-review`; };
 function tick(strong) {
   const h = native('Haptics');
   if (h) { h.impact({ style: strong ? 'MEDIUM' : 'LIGHT' }).catch(() => {}); return; }
@@ -316,7 +332,9 @@ function renderHome() {
       const g = groupById(x.groupId);
       return `<button class="opt-row" type="button" data-past="${esc(x.id)}">${avatarHtml(byId(st[0]?.id || ''))}
         <span><span class="t">${esc(fmtDate(x.createdAt))} · ${esc(g ? g.name : FORMAT[x.format].name)}</span><span class="d">${esc(FORMAT[x.format].name)} · ${x.playerIds.length} players${st[0] && st[0].won ? ` · ${esc(st[0].name)} won ${st[0].won}` : ''}</span></span>${I.chev}</button>`;
-    }).join('')}</div></section>` : ''}`;
+    }).join('')}</div></section>` : ''}
+    ${past.length ? `<section class="sec"><div class="group"><button class="opt-row" type="button" id="rateApp"><span class="avatar" style="background:var(--accent-soft)"><span class="fic"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" style="fill:none;stroke:currentColor;stroke-width:2;stroke-linejoin:round"><path d="m12 3.8 2.5 5.1 5.6.8-4 3.9.9 5.6-5-2.6-5 2.6.9-5.6-4-3.9 5.6-.8Z"/></svg></span></span><span><span class="t">Enjoying Open Play Pal?</span><span class="d">Leave a quick rating on the App Store</span></span>${I.chev}</button></div></section>` : ''}`;
+  const rate = view.querySelector('#rateApp'); if (rate) rate.onclick = openWriteReview;
   const r = view.querySelector('#resume'); if (r) r.onclick = () => go('session');
   const st = view.querySelector('#start'); if (st) st.onclick = () => go('new');
   const q = view.querySelector('#quick'); if (q) q.onclick = () => openCaller({ quick: true });
@@ -565,6 +583,7 @@ function endSession(s) {
   if (courtLive) liveEnd();
   s.ended = true; s.endedAt = Date.now(); state.activeId = null; save();
   go('home'); pastSheet(s);
+  if (sessionGames(s).length) askForReview();
 }
 function sessionMenu(s) {
   const others = state.players.filter(p => !s.playerIds.includes(p.id));
