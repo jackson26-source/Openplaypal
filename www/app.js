@@ -486,6 +486,7 @@ function wireScoreBoxes(s, courtAt, after) {
     c.score = c.score ? [...c.score] : [0, 0];
     c.score[side] = Math.max(0, Math.min(40, c.score[side] + Number(b.dataset.d)));
     if (after) after(Number(b.dataset.c), c.score);
+    if (!after && s.rounds && c.a && c.b) liveCourt(s, Number(b.dataset.c), c);
     tick(); save(); go('session', { keepScroll: true });
   });
 }
@@ -561,6 +562,7 @@ function startPlayoffs(s) {
   save(); sessionTab = 'bracket'; go('session'); toast('Seeded from pool play');
 }
 function endSession(s) {
+  if (courtLive) liveEnd();
   s.ended = true; s.endedAt = Date.now(); state.activeId = null; save();
   go('home'); pastSheet(s);
 }
@@ -873,7 +875,7 @@ function openCaller(c) {
   document.body.dataset.screen = 'caller';
   document.body.classList.remove('pushed');
   stopTimerLoop();
-  saveLive(); renderCaller(); speak(); liveStart();
+  courtLive = null; saveLive(); renderCaller(); speak(); liveStart();
 }
 // ---------- Lock Screen / Dynamic Island / Apple Watch live score ----------
 function liveState() {
@@ -887,7 +889,20 @@ function liveTitle() {
 }
 function liveStart() { const p = native('LiveScore'); if (!p) return; p.start({ teamA: ctx.names[0], teamB: ctx.names[1], title: liveTitle(), target: game.to, ...liveState() }).catch(() => {}); }
 function liveUpdate() { const p = native('LiveScore'); if (!p) return; (game.over ? p.end({ keep: true, ...liveState() }) : p.update(liveState())).catch(() => {}); }
-function liveEnd() { const p = native('LiveScore'); if (!p) return; p.end({ keep: false }).catch(() => {}); }
+function liveEnd() { courtLive = null; const p = native('LiveScore'); if (!p) return; p.end({ keep: false }).catch(() => {}); }
+// The quick + / - scores on the courts screen feed the live score too (no serve tracking there).
+let courtLive = null;
+function liveCourt(s, i, c) {
+  const p = native('LiveScore'); if (!p) return;
+  const to = (s.opts && s.opts.to) || 11, [x, y] = c.score || [0, 0];
+  const over = (x >= to || y >= to) && Math.abs(x - y) >= 2;
+  const st = { scoreA: x, scoreB: y, call: `${x}–${y}`, serving: -1, serverLabel: '', over, winner: over ? (x > y ? 0 : 1) : -1 };
+  const key = `${s.id}:${s.rounds.length}:${i}`;
+  if (courtLive !== key) {
+    courtLive = key;
+    p.start({ teamA: teamName(c.a), teamB: teamName(c.b), title: `Court ${i + 1} · Round ${s.rounds.length}`, target: to, ...st }).catch(() => {});
+  } else (over ? p.end({ keep: true, ...st }) : p.update(st)).catch(() => {});
+}
 
 // Keep a game in progress if the phone locks or the app is closed mid-game.
 function saveLive() { state.live = { game, ctx }; save(); }
